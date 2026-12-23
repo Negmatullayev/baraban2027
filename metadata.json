@@ -1,0 +1,6 @@
+{
+  "name": "Omadli Baraban — Omad Shou",
+  "description": "Telegram Mini App (WebApp) va bot — baraban aylantirish, sovg'a qutisi, bonus savol, referal tizimi va pul yechish bilan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
