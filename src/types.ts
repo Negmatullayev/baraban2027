@@ -100,7 +100,7 @@ export interface GroupClaimItem {
 }
 
 export interface AppStatePayload {
-  mode: 'live' | 'demo';
+  mode: 'live' | 'demo' | 'web';
   botUsername: string;
   user: UserProfile;
   channels: ChannelInfo[];
@@ -108,7 +108,7 @@ export interface AppStatePayload {
     subscribed: boolean;
     missing: ChannelInfo[];
     results: ChannelCheckResult[];
-    mode: 'live' | 'demo';
+    mode: 'live' | 'demo' | 'web';
   };
   wheelSegments: WheelSegment[];
   referrals: ReferralEntry[];

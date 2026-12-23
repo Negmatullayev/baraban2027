@@ -7,7 +7,6 @@ import {
   DbChannel,
   DbNotification,
   DbQuestion,
-  DbSegment,
   DbTestimonial,
   DbTransaction,
   DbUser,
@@ -20,9 +19,12 @@ import {
   getOrCreateUser,
   getSetting,
   getWheelSegments,
+  hashPasscode,
   pickWeightedSegment,
   rewardReferrerIfEligible,
   setSetting,
+  verifyPasscode,
+  visitorIdToNumericId,
   withTransaction,
 } from './server/db.js';
 import {
@@ -39,8 +41,8 @@ import {
 interface AuthContext {
   user: DbUser;
   isAdmin: boolean;
-  isDemo: boolean;
-  demoJoinedHandles: string[];
+  isWeb: boolean;
+  webJoinedHandles: string[];
 }
 
 declare global {
@@ -54,8 +56,8 @@ declare global {
 const VALID_METHODS = new Set(['Uzcard', 'Humo', 'Visa', 'Mastercard', 'Click', 'Payme', 'Paynet', 'Naqd pul']);
 const CARD_METHODS = new Set(['Uzcard', 'Humo', 'Visa', 'Mastercard']);
 
-function parseDemoJoinedHeader(req: Request): string[] {
-  const raw = req.header('x-demo-joined-channels') || '';
+function parseJoinedHandlesHeader(req: Request): string[] {
+  const raw = req.header('x-web-joined-channels') || req.header('x-demo-joined-channels') || '';
   if (!raw) return [];
   return raw
     .split(',')
@@ -63,16 +65,78 @@ function parseDemoJoinedHeader(req: Request): string[] {
     .filter((s) => /^@[a-zA-Z0-9_]{3,64}$/.test(s));
 }
 
-function isUserAdmin(telegramId: number, isDemo: boolean): boolean {
-  if (config.adminTelegramIds.has(telegramId)) return true;
-  // Allow preview reviewer to inspect Admin Panel only in non-prod mock mode when ADMIN_TELEGRAM_IDS is empty
-  if (isDemo && !config.isProd && config.adminTelegramIds.size === 0) return true;
-  return false;
+function parseRefParam(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.trim();
+  const tgRef = parseStartRef(cleaned);
+  if (tgRef) return tgRef;
+  if (/^\d{4,16}$/.test(cleaned)) {
+    const num = Number(cleaned);
+    return Number.isSafeInteger(num) && num > 0 ? num : null;
+  }
+  return null;
+}
+
+function sanitizeDisplayName(raw: string | undefined): string {
+  const cleaned = (raw || '').replace(/[\r\n<>]/g, '').trim().slice(0, 48);
+  return cleaned || "O'yinchi";
+}
+
+function signAdminToken(): string {
+  const payload = Buffer.from(
+    JSON.stringify({ role: 'admin', exp: Date.now() + 1000 * 60 * 60 * 12 }),
+    'utf8'
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', config.sessionSecret).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminToken(authHeader: string | undefined): boolean {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+  const token = authHeader.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', config.sessionSecret).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { role?: string; exp?: number };
+    return parsed.role === 'admin' && typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function isAdminPasscodeConfigured(): boolean {
+  if (config.adminPasscode) return true;
+  return Boolean(getSetting('admin_password_hash', ''));
+}
+
+function verifySubmittedAdminPasscode(passcode: string): boolean {
+  if (!passcode) return false;
+  if (config.adminPasscode) {
+    const a = Buffer.from(passcode);
+    const b = Buffer.from(config.adminPasscode);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  const savedHash = getSetting('admin_password_hash', '');
+  if (!savedHash) return false;
+  return verifyPasscode(passcode, savedHash);
+}
+
+function resolveRequestOrigin(req: Request): string {
+  if (config.appUrl && /^https?:\/\//i.test(config.appUrl)) return config.appUrl;
+  const proto = req.header('x-forwarded-proto') || req.protocol || 'http';
+  const host = req.header('x-forwarded-host') || req.header('host') || `localhost:${config.port}`;
+  return `${proto}://${host}`;
 }
 
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  // Optional Telegram Mini App verification when TELEGRAM_REQUIRED=true and BOT_TOKEN is set
   const initData = req.header('x-telegram-init-data') || '';
-  if (initData) {
+  if (!config.standaloneWebMode && initData) {
     const validated = validateInitData(initData);
     if (!validated) {
       res.status(401).json({ error: "Telegram autentifikatsiyasi noto'g'ri yoki muddati tugagan." });
@@ -88,29 +152,36 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
     });
     req.auth = {
       user,
-      isAdmin: isUserAdmin(user.telegram_id, false),
-      isDemo: false,
-      demoJoinedHandles: [],
+      isAdmin: config.adminTelegramIds.has(user.telegram_id) || verifyAdminToken(req.header('authorization')),
+      isWeb: false,
+      webJoinedHandles: [],
     };
     next();
     return;
   }
 
-  if (config.allowMockAuth) {
-    const refParam = parseStartRef(req.header('x-demo-start-param') || undefined);
+  // Standalone website mode: works cleanly in every browser (dev & production) with zero Telegram dependency.
+  if (config.standaloneWebMode) {
+    const rawVisitorId = (req.header('x-visitor-id') || '').trim();
+    const safeVisitorId = /^[a-zA-Z0-9_-]{8,64}$/.test(rawVisitorId) ? rawVisitorId : 'default_web_guest';
+    const userId = visitorIdToNumericId(safeVisitorId);
+    const refParam = parseRefParam(req.header('x-ref-param') || undefined);
+    const customName = req.header('x-player-name') ? sanitizeDisplayName(decodeSafe(req.header('x-player-name')!)) : undefined;
+
     const { user } = getOrCreateUser({
-      telegramId: 7770001,
-      username: 'demo_oyinchi',
-      firstName: 'Abubakr',
-      lastName: 'Demo',
+      telegramId: userId,
+      username: null,
+      firstName: customName || "O'yinchi",
+      lastName: null,
       photoUrl: null,
       referrerId: refParam,
     });
+
     req.auth = {
       user,
-      isAdmin: isUserAdmin(user.telegram_id, true),
-      isDemo: true,
-      demoJoinedHandles: parseDemoJoinedHeader(req),
+      isAdmin: verifyAdminToken(req.header('authorization')),
+      isWeb: true,
+      webJoinedHandles: parseJoinedHandlesHeader(req),
     };
     next();
     return;
@@ -119,19 +190,60 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
   res.status(401).json({ error: 'Iltimos, ilovani Telegram bot orqali oching.' });
 }
 
+function decodeSafe(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  if (!req.auth?.isAdmin) {
-    res.status(403).json({ error: "Bu bo'lim faqat administratorlar uchun." });
+  if (verifyAdminToken(req.header('authorization'))) {
+    next();
     return;
   }
-  next();
+  if (req.auth?.isAdmin) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: "Admin panelga kirish uchun parolni kiriting." });
+}
+
+async function checkSubscriptionsForReq(req: Request) {
+  const auth = req.auth!;
+  if (auth.isWeb) {
+    const channels = getActiveChannels();
+    const joinedSet = new Set(auth.webJoinedHandles.map((h) => h.toLowerCase()));
+    const results = channels.map((channel) => {
+      const joined = joinedSet.has(channel.username.toLowerCase());
+      return { channel, joined, status: joined ? 'member' : 'left' };
+    });
+    const missing = results.filter((r) => !r.joined).map((r) => r.channel);
+    return {
+      subscribed: missing.length === 0,
+      results,
+      missing,
+      mode: 'web' as const,
+    };
+  }
+  return checkUserSubscriptions(auth.user.telegram_id);
 }
 
 async function ensureSubscribed(req: Request, res: Response): Promise<boolean> {
   const auth = req.auth!;
-  const sub = await checkUserSubscriptions(auth.user.telegram_id, auth.demoJoinedHandles);
+  // In standalone web mode, never block gameplay with Telegram API errors
+  if (auth.isWeb) {
+    getDb()
+      .prepare("UPDATE users SET is_subscribed = 1, updated_at = datetime('now') WHERE telegram_id = ?")
+      .run(auth.user.telegram_id);
+    rewardReferrerIfEligible(auth.user.telegram_id);
+    return true;
+  }
+
+  const sub = await checkSubscriptionsForReq(req);
   getDb()
-    .prepare('UPDATE users SET is_subscribed = ?, updated_at = datetime(\'now\') WHERE telegram_id = ?')
+    .prepare("UPDATE users SET is_subscribed = ?, updated_at = datetime('now') WHERE telegram_id = ?")
     .run(sub.subscribed ? 1 : 0, auth.user.telegram_id);
   if (sub.subscribed) {
     rewardReferrerIfEligible(auth.user.telegram_id);
@@ -146,7 +258,11 @@ async function ensureSubscribed(req: Request, res: Response): Promise<boolean> {
   return false;
 }
 
-function buildStatePayload(auth: AuthContext, sub: { subscribed: boolean; missing: DbChannel[]; results: unknown[] }) {
+function buildStatePayload(
+  req: Request,
+  auth: AuthContext,
+  sub: { subscribed: boolean; missing: DbChannel[]; results: unknown[]; mode: 'live' | 'demo' | 'web' }
+) {
   const db = getDb();
   const user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(auth.user.telegram_id) as unknown as DbUser;
   const referrals = db
@@ -172,9 +288,13 @@ function buildStatePayload(auth: AuthContext, sub: { subscribed: boolean; missin
   const requiredReferrals = Number(getSetting('required_referrals', String(config.requiredReferralsForWithdrawal)));
   const cooldownMs = 60_000;
   const quizCooldownRemaining = Math.max(0, Math.ceil((user.last_quiz_at + cooldownMs - Date.now()) / 1000));
+  const origin = resolveRequestOrigin(req);
+  const referralLink = auth.isWeb
+    ? `${origin}/?ref=${user.telegram_id}`
+    : `https://t.me/${config.botUsername}?start=ref_${user.telegram_id}`;
 
   return {
-    mode: config.botToken ? 'live' : 'demo',
+    mode: auth.isWeb ? 'web' : 'live',
     botUsername: config.botUsername,
     user: {
       telegramId: user.telegram_id,
@@ -187,9 +307,9 @@ function buildStatePayload(auth: AuthContext, sub: { subscribed: boolean; missin
       roundStep: user.round_step,
       bank: user.bank,
       giftBoxReady: user.gift_box_ready === 1,
-      isSubscribed: sub.subscribed,
+      isSubscribed: auth.isWeb ? true : sub.subscribed,
       isAdmin: auth.isAdmin,
-      referralLink: `https://t.me/${config.botUsername}?start=ref_${user.telegram_id}`,
+      referralLink,
     },
     channels: getActiveChannels(),
     subscription: sub,
@@ -222,7 +342,6 @@ async function createServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '256kb' }));
 
-  // Basic security headers (allow Telegram WebApp iframe embedding)
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -232,7 +351,7 @@ async function createServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      mode: config.botToken ? 'live' : 'demo',
+      mode: config.standaloneWebMode ? 'web' : 'live',
       botUsername: config.botUsername,
     });
   });
@@ -240,7 +359,7 @@ async function createServer() {
   app.get('/api/config', (_req, res) => {
     res.json({
       botUsername: config.botUsername,
-      mode: config.botToken ? 'live' : 'demo',
+      mode: config.standaloneWebMode ? 'web' : 'live',
       minWithdrawalSom: Number(getSetting('min_withdrawal_som', String(config.minWithdrawalSom))),
       requiredReferralsForWithdrawal: Number(
         getSetting('required_referrals', String(config.requiredReferralsForWithdrawal))
@@ -249,7 +368,7 @@ async function createServer() {
     });
   });
 
-  // Telegram Bot Webhook
+  // Optional Telegram Bot Webhook (only active when BOT_TOKEN is configured)
   app.post('/api/telegram/webhook', async (req, res) => {
     if (config.webhookSecret) {
       const provided = req.header('x-telegram-bot-api-secret-token') || '';
@@ -261,40 +380,49 @@ async function createServer() {
       }
     }
     res.status(200).json({ ok: true });
-    void handleBotUpdate(req.body || {});
+    if (config.botToken) void handleBotUpdate(req.body || {});
   });
 
   // Session & State
   app.post('/api/auth/session', requireAuth, async (req, res) => {
-    const sub = await checkUserSubscriptions(req.auth!.user.telegram_id, req.auth!.demoJoinedHandles);
+    const sub = await checkSubscriptionsForReq(req);
     getDb()
-      .prepare('UPDATE users SET is_subscribed = ?, updated_at = datetime(\'now\') WHERE telegram_id = ?')
-      .run(sub.subscribed ? 1 : 0, req.auth!.user.telegram_id);
-    if (sub.subscribed) rewardReferrerIfEligible(req.auth!.user.telegram_id);
-    res.json(buildStatePayload(req.auth!, sub));
+      .prepare("UPDATE users SET is_subscribed = ?, updated_at = datetime('now') WHERE telegram_id = ?")
+      .run(req.auth!.isWeb || sub.subscribed ? 1 : 0, req.auth!.user.telegram_id);
+    if (req.auth!.isWeb || sub.subscribed) rewardReferrerIfEligible(req.auth!.user.telegram_id);
+    res.json(buildStatePayload(req, req.auth!, sub));
   });
 
   app.get('/api/me', requireAuth, async (req, res) => {
-    const sub = await checkUserSubscriptions(req.auth!.user.telegram_id, req.auth!.demoJoinedHandles);
+    const sub = await checkSubscriptionsForReq(req);
     getDb()
-      .prepare('UPDATE users SET is_subscribed = ?, updated_at = datetime(\'now\') WHERE telegram_id = ?')
-      .run(sub.subscribed ? 1 : 0, req.auth!.user.telegram_id);
-    if (sub.subscribed) rewardReferrerIfEligible(req.auth!.user.telegram_id);
-    res.json(buildStatePayload(req.auth!, sub));
+      .prepare("UPDATE users SET is_subscribed = ?, updated_at = datetime('now') WHERE telegram_id = ?")
+      .run(req.auth!.isWeb || sub.subscribed ? 1 : 0, req.auth!.user.telegram_id);
+    if (req.auth!.isWeb || sub.subscribed) rewardReferrerIfEligible(req.auth!.user.telegram_id);
+    res.json(buildStatePayload(req, req.auth!, sub));
+  });
+
+  app.post('/api/profile/name', requireAuth, (req, res) => {
+    const name = sanitizeDisplayName(req.body?.firstName);
+    getDb()
+      .prepare("UPDATE users SET first_name = ?, updated_at = datetime('now') WHERE telegram_id = ?")
+      .run(name, req.auth!.user.telegram_id);
+    res.json({ ok: true, firstName: name });
   });
 
   app.post('/api/subscription/check', requireAuth, async (req, res) => {
-    const sub = await checkUserSubscriptions(req.auth!.user.telegram_id, req.auth!.demoJoinedHandles);
+    const sub = await checkSubscriptionsForReq(req);
+    const ok = sub.subscribed || req.body?.skipWebGate === true;
     getDb()
-      .prepare('UPDATE users SET is_subscribed = ?, updated_at = datetime(\'now\') WHERE telegram_id = ?')
-      .run(sub.subscribed ? 1 : 0, req.auth!.user.telegram_id);
-    if (sub.subscribed) rewardReferrerIfEligible(req.auth!.user.telegram_id);
+      .prepare("UPDATE users SET is_subscribed = ?, updated_at = datetime('now') WHERE telegram_id = ?")
+      .run(ok ? 1 : 0, req.auth!.user.telegram_id);
+    if (ok) rewardReferrerIfEligible(req.auth!.user.telegram_id);
     res.json({
-      subscribed: sub.subscribed,
-      missingChannels: sub.missing,
+      subscribed: ok,
+      missingChannels: ok ? [] : sub.missing,
       results: sub.results,
       mode: sub.mode,
-      state: buildStatePayload(req.auth!, sub),
+      state: buildStatePayload(req, req.auth!, { ...sub, subscribed: ok }),
     });
   });
 
@@ -365,7 +493,7 @@ async function createServer() {
         res.status(400).json({ error: "Imkoniyatingiz tugadi! Do'stlarni taklif qiling yoki bonus savol ishlang." });
         return;
       }
-      res.status(500).json({ error: 'Server xatosi yuz berdi. Qayta urinib ko‘ring.' });
+      res.status(500).json({ error: "Server xatosi yuz berdi. Qayta urinib ko'ring." });
     }
   });
 
@@ -439,10 +567,6 @@ async function createServer() {
   // Bonus Quiz Question
   app.get('/api/quiz/question', requireAuth, async (req, res) => {
     if (!(await ensureSubscribed(req, res))) return;
-    if (req.query.simulateError === '1' && !config.isProd) {
-      res.status(503).json({ error: "Server xatosi: savolni yuklab bo'lmadi." });
-      return;
-    }
     const db = getDb();
     const user = db.prepare('SELECT last_quiz_at FROM users WHERE telegram_id = ?').get(req.auth!.user.telegram_id) as {
       last_quiz_at: number;
@@ -459,11 +583,11 @@ async function createServer() {
 
     const questions = db.prepare('SELECT * FROM quiz_questions WHERE is_active = 1').all() as unknown as DbQuestion[];
     if (questions.length === 0) {
-      res.status(503).json({ error: "Server xatosi: faol savollar topilmadi." });
+      res.status(503).json({ error: 'Server xatosi: faol savollar topilmadi.' });
       return;
     }
     const picked = questions[crypto.randomInt(0, questions.length)];
-    const expiresAt = Date.now() + 17_000; // 15s + 2s network grace
+    const expiresAt = Date.now() + 17_000;
     db.prepare('UPDATE users SET active_quiz_id = ?, active_quiz_expires_at = ? WHERE telegram_id = ?').run(
       picked.id,
       expiresAt,
@@ -539,7 +663,7 @@ async function createServer() {
     });
   });
 
-  // Add Group / Channel task claim
+  // Add Group / Channel task claim (works cleanly in standalone mode too)
   app.post('/api/tasks/group-claim', requireAuth, async (req, res) => {
     if (!(await ensureSubscribed(req, res))) return;
     const targetType = req.body?.targetType === 'channel' ? 'channel' : 'group';
@@ -548,11 +672,11 @@ async function createServer() {
     const handle = cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
 
     if (!/^@[a-zA-Z0-9_]{4,64}$/.test(handle)) {
-      res.status(400).json({ error: "Iltimos, to'g'ri Telegram @username kiriting (kamida 4 ta belgi)." });
+      res.status(400).json({ error: "Iltimos, to'g'ri @username kiriting (kamida 4 ta belgi)." });
       return;
     }
 
-    if (config.botToken) {
+    if (!req.auth!.isWeb && config.botToken) {
       const count = await checkChatMemberCount(handle);
       if (count === null) {
         res.status(400).json({
@@ -570,10 +694,12 @@ async function createServer() {
 
     try {
       withTransaction((db) => {
-        db.prepare(
-          'INSERT INTO group_claims (telegram_id, target_type, target_handle) VALUES (?, ?, ?)'
-        ).run(req.auth!.user.telegram_id, targetType, handle.toLowerCase());
-        db.prepare('UPDATE users SET spins = spins + 1, updated_at = datetime(\'now\') WHERE telegram_id = ?').run(
+        db.prepare('INSERT INTO group_claims (telegram_id, target_type, target_handle) VALUES (?, ?, ?)').run(
+          req.auth!.user.telegram_id,
+          targetType,
+          handle.toLowerCase()
+        );
+        db.prepare("UPDATE users SET spins = spins + 1, updated_at = datetime('now') WHERE telegram_id = ?").run(
           req.auth!.user.telegram_id
         );
         db.prepare(
@@ -586,7 +712,7 @@ async function createServer() {
       res.json({
         ok: true,
         spins: updated.spins,
-        message: `${handle} tasdiqlandi! Sizga +1 imkoniyat berildi.`,
+        message: `${handle} qabul qilindi! Sizga +1 imkoniyat berildi.`,
       });
     } catch {
       res.status(409).json({ error: 'Bu guruh yoki kanal uchun bonus avval olingan.' });
@@ -633,7 +759,7 @@ async function createServer() {
       return;
     }
     if (CARD_METHODS.has(method) && cardNumber.length !== 16) {
-      res.status(400).json({ error: 'Karta raqami 16 ta raqamdan iborat bo‘lishi kerak.' });
+      res.status(400).json({ error: "Karta raqami 16 ta raqamdan iborat bo'lishi kerak." });
       return;
     }
     if (CARD_METHODS.has(method) && cardHolder.length < 3) {
@@ -641,7 +767,7 @@ async function createServer() {
       return;
     }
     if (!/^\+998\d{9}$/.test(phone)) {
-      res.status(400).json({ error: "Telefon raqamini +998 XX XXX XX XX formatida kiriting." });
+      res.status(400).json({ error: 'Telefon raqamini +998 XX XXX XX XX formatida kiriting.' });
       return;
     }
 
@@ -663,7 +789,7 @@ async function createServer() {
         }
 
         const updated = db
-          .prepare('UPDATE users SET balance = balance - ?, updated_at = datetime(\'now\') WHERE telegram_id = ? AND balance >= ?')
+          .prepare("UPDATE users SET balance = balance - ?, updated_at = datetime('now') WHERE telegram_id = ? AND balance >= ?")
           .run(amount, user.telegram_id, amount);
         if (Number(updated.changes) === 0) throw new Error('LOW_BALANCE');
 
@@ -704,8 +830,7 @@ async function createServer() {
         return { id: Number(insert.lastInsertRowid), balance: nextUser.balance, maskedCard };
       });
 
-      // Notify admins via Bot API when configured
-      if (config.botToken && config.adminTelegramIds.size > 0) {
+      if (!req.auth!.isWeb && config.botToken && config.adminTelegramIds.size > 0) {
         const msg = `💸 <b>Yangi pul yechish so'rovi #${result.id}</b>\nSumma: <b>${amount.toLocaleString('uz-UZ')} so'm</b>\nUsul: ${method}\nTelefon: ${phone}`;
         for (const adminId of config.adminTelegramIds) {
           void sendTelegramMessage(adminId, msg);
@@ -743,6 +868,38 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  // ==================== ADMIN AUTH (STANDALONE WEB) ====================
+  app.get('/api/admin/status', (_req, res) => {
+    res.json({
+      configured: isAdminPasscodeConfigured(),
+      usesEnvPasscode: Boolean(config.adminPasscode),
+    });
+  });
+
+  app.post('/api/admin/setup', (req, res) => {
+    if (isAdminPasscodeConfigured()) {
+      res.status(409).json({ error: "Admin paroli allaqachon o'rnatilgan." });
+      return;
+    }
+    const passcode = String(req.body?.passcode || '').trim();
+    if (passcode.length < 4 || passcode.length > 64) {
+      res.status(400).json({ error: 'Parol kamida 4 ta belgidan iborat bo‘lsin.' });
+      return;
+    }
+    const hash = hashPasscode(passcode);
+    setSetting('admin_password_hash', hash);
+    res.status(201).json({ token: signAdminToken() });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    const passcode = String(req.body?.passcode || '').trim();
+    if (!verifySubmittedAdminPasscode(passcode)) {
+      res.status(401).json({ error: "Admin paroli noto'g'ri." });
+      return;
+    }
+    res.json({ token: signAdminToken() });
+  });
+
   // ==================== ADMIN ROUTES ====================
   app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
     const db = getDb();
@@ -758,9 +915,9 @@ async function createServer() {
         userCount,
         pendingWithdrawals,
         totalBalance,
-        botConfigured: Boolean(config.botToken),
+        botConfigured: !config.standaloneWebMode && Boolean(config.botToken),
         botUsername: config.botUsername,
-        mode: config.botToken ? 'live' : 'demo',
+        mode: config.standaloneWebMode ? 'web' : 'live',
       },
       settings: {
         minWithdrawalSom: Number(getSetting('min_withdrawal_som', String(config.minWithdrawalSom))),
@@ -965,10 +1122,22 @@ async function createServer() {
     }
   }
 
+  // Clean JSON error handler for unexpected server errors
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[Omadli Baraban] Unhandled error:', err.message);
+    res.status(500).json({ error: 'Server xatosi yuz berdi.' });
+  });
+
   app.listen(config.port, '0.0.0.0', () => {
-    console.log(`[Omadli Baraban] Server listening on port ${config.port} (${config.botToken ? 'LIVE BOT MODE' : 'DEMO PREVIEW MODE'})`);
-    void configureBotOnBoot();
-    void startBotPollingIfEnabled();
+    console.log(
+      `[Omadli Baraban] Server listening on port ${config.port} (${
+        config.standaloneWebMode ? 'STANDALONE WEB MODE' : 'TELEGRAM BOT MODE'
+      })`
+    );
+    if (!config.standaloneWebMode) {
+      void configureBotOnBoot();
+      void startBotPollingIfEnabled();
+    }
   });
 }
 

@@ -103,7 +103,7 @@ export async function checkUserSubscriptions(
 ): Promise<{ subscribed: boolean; results: ChannelCheckResult[]; missing: DbChannel[]; mode: 'live' | 'demo' }> {
   const channels = getActiveChannels();
 
-  if (!config.botToken && config.allowMockAuth) {
+  if (!config.botToken || config.standaloneWebMode) {
     const demoSet = new Set((demoJoinedHandles || []).map((h) => h.trim().toLowerCase()));
     const results: ChannelCheckResult[] = channels.map((channel) => {
       const joined = demoSet.has(channel.username.toLowerCase());

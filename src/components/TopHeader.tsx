@@ -47,16 +47,17 @@ export function TopHeader({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {user.isAdmin && (
-            <button
-              type="button"
-              onClick={onOpenAdmin}
-              aria-label="Admin panel"
-              className="flex h-10 w-10 items-center justify-center rounded-xl text-amber-300 transition-colors hover:bg-white/10 active:scale-95"
-            >
-              <ShieldCheck className="h-5 w-5" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onOpenAdmin}
+            aria-label="Admin panel"
+            title="Admin panel"
+            className={`flex h-10 w-10 items-center justify-center rounded-xl transition-colors hover:bg-white/10 active:scale-95 ${
+              user.isAdmin ? 'text-amber-300' : 'text-blue-200/75'
+            }`}
+          >
+            <ShieldCheck className="h-5 w-5" />
+          </button>
           <button
             type="button"
             onClick={onToggleSound}

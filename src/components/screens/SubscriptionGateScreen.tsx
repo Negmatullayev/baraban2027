@@ -1,5 +1,5 @@
 import { AlertCircle, CheckCircle2, Loader2, Megaphone, ShieldCheck } from 'lucide-react';
-import { openTelegramLink } from '../../lib/telegram';
+import { openExternalLink } from '../../lib/telegram';
 import { ChannelCheckResult, ChannelInfo } from '../../types';
 
 interface SubscriptionGateScreenProps {
@@ -8,10 +8,10 @@ interface SubscriptionGateScreenProps {
   missingChannels: ChannelInfo[];
   errorText: string | null;
   checking: boolean;
-  mode: 'live' | 'demo';
+  mode: 'live' | 'demo' | 'web';
   demoJoined: string[];
   onToggleDemoChannel: (username: string) => void;
-  onVerify: () => void;
+  onVerify: (skipWebGate?: boolean) => void;
 }
 
 export function SubscriptionGateScreen({
@@ -29,6 +29,7 @@ export function SubscriptionGateScreen({
   for (const r of results) {
     joinedMap.set(r.channel.username.toLowerCase(), r.joined);
   }
+  const isWebLike = mode === 'web' || mode === 'demo';
 
   return (
     <div className="flex min-h-full flex-1 flex-col items-center justify-center px-4 py-8">
@@ -50,16 +51,15 @@ export function SubscriptionGateScreen({
             Xush kelibsiz!
           </h1>
           <p className="mt-2 text-[14px] leading-relaxed text-blue-100/90">
-            O&apos;yinni boshlash va har bir sovrinni olish uchun quyidagi rasmiy kanallarga a&apos;zo bo&apos;ling:
+            Yangiliklar va yutuqlarni kuzatib borish uchun quyidagi rasmiy kanallarimizga qo&apos;shiling:
           </p>
         </div>
 
         <div className="mt-5 space-y-3">
           {channels.map((ch) => {
-            const isJoined =
-              mode === 'demo'
-                ? demoJoined.some((h) => h.toLowerCase() === ch.username.toLowerCase())
-                : Boolean(joinedMap.get(ch.username.toLowerCase()));
+            const isJoined = isWebLike
+              ? demoJoined.some((h) => h.toLowerCase() === ch.username.toLowerCase())
+              : Boolean(joinedMap.get(ch.username.toLowerCase()));
 
             return (
               <div
@@ -90,8 +90,8 @@ export function SubscriptionGateScreen({
                   <button
                     type="button"
                     onClick={() => {
-                      openTelegramLink(ch.url);
-                      if (mode === 'demo' && !isJoined) {
+                      openExternalLink(ch.url);
+                      if (isWebLike && !isJoined) {
                         onToggleDemoChannel(ch.username);
                       }
                     }}
@@ -109,7 +109,6 @@ export function SubscriptionGateScreen({
           })}
         </div>
 
-        {/* Missing channels or error banner */}
         {(errorText || missingChannels.length > 0) && (
           <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-400/40 bg-rose-500/15 px-3 py-2.5 text-[12px] leading-snug text-rose-100">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
@@ -117,7 +116,7 @@ export function SubscriptionGateScreen({
               {errorText && <div className="font-semibold">{errorText}</div>}
               {missingChannels.length > 0 && (
                 <div className="mt-0.5 text-rose-200/90">
-                  A&apos;zo bo&apos;lmagan: {missingChannels.map((c) => c.username).join(', ')}
+                  Belgilanmagan: {missingChannels.map((c) => c.username).join(', ')}
                 </div>
               )}
             </div>
@@ -126,7 +125,7 @@ export function SubscriptionGateScreen({
 
         <button
           type="button"
-          onClick={onVerify}
+          onClick={() => onVerify(false)}
           disabled={checking}
           className="btn-gold mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-2xl text-[15px] font-extrabold tracking-wide transition disabled:opacity-70"
         >
@@ -143,24 +142,15 @@ export function SubscriptionGateScreen({
           )}
         </button>
 
-        {mode === 'demo' && (
-          <div className="mt-4 rounded-xl border border-amber-300/20 bg-white/5 px-3 py-2.5 text-center text-[11px] leading-snug text-blue-100/80">
-            Preview rejimida `BOT_TOKEN` ulanmagan: &quot;A&apos;ZO BO&apos;LISH&quot; tugmasini bosib sinov tariqasida a&apos;zolikni belgilang yoki{' '}
-            <button
-              type="button"
-              onClick={() => {
-                channels.forEach((c) => {
-                  if (!demoJoined.some((h) => h.toLowerCase() === c.username.toLowerCase())) {
-                    onToggleDemoChannel(c.username);
-                  }
-                });
-              }}
-              className="font-bold text-amber-300 underline"
-            >
-              barchasini belgilash
-            </button>
-            .
-          </div>
+        {isWebLike && (
+          <button
+            type="button"
+            onClick={() => onVerify(true)}
+            disabled={checking}
+            className="mt-3 w-full py-2 text-center text-[13px] font-semibold text-blue-200/90 transition hover:text-amber-200"
+          >
+            Hozircha o&apos;tkazib yuborish →
+          </button>
         )}
       </div>
     </div>

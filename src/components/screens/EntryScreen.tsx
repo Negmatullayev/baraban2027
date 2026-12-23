@@ -12,7 +12,7 @@ export function EntryScreen({ soundOn, onToggleSound, onEnter }: EntryScreenProp
     <div className="relative flex min-h-full flex-1 flex-col items-center justify-between px-6 py-10">
       <div className="flex w-full items-center justify-between">
         <span className="text-xs font-semibold tracking-wider text-amber-200/80 uppercase">
-          Rasmiy Mini App
+          Rasmiy o&apos;yin sayti
         </span>
         <button
           type="button"

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import 'dotenv/config';
 import path from 'path';
 
@@ -6,15 +7,17 @@ export interface AppConfig {
   nodeEnv: string;
   isProd: boolean;
   appUrl: string;
+  standaloneWebMode: boolean;
   botToken: string;
   botUsername: string;
   webhookSecret: string;
   useBotPolling: boolean;
   requiredChannels: string[];
   adminTelegramIds: Set<number>;
+  adminPasscode: string;
+  sessionSecret: string;
   databaseUrl: string;
   sqlitePath: string;
-  allowMockAuth: boolean;
   minWithdrawalSom: number;
   requiredReferralsForWithdrawal: number;
 }
@@ -26,7 +29,9 @@ function parseChannels(raw: string | undefined): string[] {
     .split(',')
     .map((item) => item.trim())
     .filter(Boolean)
-    .map((item) => (item.startsWith('@') ? item : `@${item.replace(/^https?:\/\/t\.me\//i, '').replace(/\/.*$/, '')}`));
+    .map((item) =>
+      item.startsWith('@') ? item : `@${item.replace(/^https?:\/\/t\.me\//i, '').replace(/\/.*$/, '')}`
+    );
   return parsed.length > 0 ? Array.from(new Set(parsed)) : defaults;
 }
 
@@ -60,23 +65,25 @@ function resolveSqlitePath(databaseUrl: string | undefined): string {
 const nodeEnv = process.env.NODE_ENV || 'development';
 const isProd = nodeEnv === 'production';
 const botToken = (process.env.BOT_TOKEN || '').trim();
-const allowMockRaw = (process.env.ALLOW_MOCK_AUTH || '').trim().toLowerCase();
+const telegramRequired = (process.env.TELEGRAM_REQUIRED || 'false').trim().toLowerCase() === 'true';
 
 export const config: AppConfig = {
   port: Number(process.env.PORT || 3000) || 3000,
   nodeEnv,
   isProd,
   appUrl: (process.env.APP_URL || '').trim().replace(/\/+$/, ''),
+  // Standalone website mode works cleanly in every browser (dev & prod) without requiring Telegram.
+  standaloneWebMode: !telegramRequired || !botToken,
   botToken,
   botUsername: (process.env.BOT_USERNAME || 'baraban_2027_bot').trim().replace(/^@/, ''),
   webhookSecret: (process.env.WEBHOOK_SECRET || '').trim(),
   useBotPolling: (process.env.USE_BOT_POLLING || 'false').toLowerCase() === 'true',
   requiredChannels: parseChannels(process.env.REQUIRED_CHANNELS),
   adminTelegramIds: parseAdminIds(process.env.ADMIN_TELEGRAM_IDS),
-  databaseUrl: process.env.DATABASE_URL || 'sqlite:./data/omadli_baraban.db',
+  adminPasscode: (process.env.ADMIN_PASSCODE || '').trim(),
+  sessionSecret: (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex'),
+  databaseUrl: process.env.DATABASE_URL || 'file:./data/omadli_baraban.db',
   sqlitePath: resolveSqlitePath(process.env.DATABASE_URL),
-  // Strictly disabled in production. Enabled in non-prod when ALLOW_MOCK_AUTH=true or BOT_TOKEN is not yet configured.
-  allowMockAuth: !isProd && (allowMockRaw === 'true' || (!botToken && allowMockRaw !== 'false')),
   minWithdrawalSom: Math.max(
     1000,
     Number(process.env.MIN_WITHDRAWAL_AMOUNT || process.env.MIN_WITHDRAWAL_SOM || 10000) || 10000

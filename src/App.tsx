@@ -80,11 +80,7 @@ export default function App() {
     soundEngine.playClick();
     if (soundOn) soundEngine.startMusic();
     await refreshState();
-    if (appState?.subscription.subscribed) {
-      setView('main');
-    } else {
-      setView('gate');
-    }
+    setView('main');
   };
 
   const handleToggleDemoChannel = (username: string) => {
@@ -93,7 +89,7 @@ export default function App() {
     setGateError(null);
   };
 
-  const handleVerifySubscription = async () => {
+  const handleVerifySubscription = async (skipWebGate = false) => {
     setGateChecking(true);
     setGateError(null);
     soundEngine.playClick();
@@ -102,7 +98,10 @@ export default function App() {
         subscribed: boolean;
         missingChannels: ChannelInfo[];
         state: AppStatePayload;
-      }>('/api/subscription/check', { method: 'POST' });
+      }>('/api/subscription/check', {
+        method: 'POST',
+        body: JSON.stringify({ skipWebGate }),
+      });
       setAppState(res.state);
       setMissingChannels(res.missingChannels);
       if (res.subscribed) {
@@ -112,10 +111,10 @@ export default function App() {
       } else {
         soundEngine.playLoss();
         triggerHaptic('error');
-        setGateError("Barcha majburiy kanallarga a'zo bo'ling va qayta tekshiring.");
+        setGateError("Kanallarga qo'shiling yoki pastdagi tugma orqali o'tkazib yuboring.");
       }
     } catch (err) {
-      setGateError(err instanceof ApiError ? err.message : "Tekshirishda server xatosi yuz berdi.");
+      setGateError(err instanceof ApiError ? err.message : 'Tekshirishda server xatosi yuz berdi.');
     } finally {
       setGateChecking(false);
     }
@@ -241,11 +240,31 @@ export default function App() {
               missingChannels={missingChannels}
               errorText={gateError}
               checking={gateChecking}
-              mode={appState?.mode || 'demo'}
+              mode={appState?.mode || 'web'}
               demoJoined={demoJoined}
               onToggleDemoChannel={handleToggleDemoChannel}
               onVerify={handleVerifySubscription}
             />
+          )}
+
+          {view === 'main' && !appState && (
+            <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
+              <div className="stage-panel w-full max-w-[320px] rounded-3xl p-6">
+                <div className="font-display text-[26px] font-extrabold text-amber-300">
+                  Yuklanmoqda...
+                </div>
+                <p className="mt-2 text-[13px] text-blue-100/85">
+                  {gateError || "O'yin ma'lumotlari yuklanmoqda, biroz kuting."}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void refreshState()}
+                  className="btn-gold mt-4 h-11 w-full rounded-xl text-[14px] font-extrabold"
+                >
+                  Qayta urinish
+                </button>
+              </div>
+            </div>
           )}
 
           {view === 'main' && appState && (
@@ -361,7 +380,7 @@ export default function App() {
         )}
 
         {/* Admin Panel Modal */}
-        {showAdmin && appState?.user.isAdmin && (
+        {showAdmin && (
           <AdminPanelModal
             onClose={() => setShowAdmin(false)}
             onUpdated={refreshState}

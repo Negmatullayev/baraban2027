@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, Clock, Gift, Loader2, Megaphone, Plus, Star, Users, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, apiFetch } from '../../lib/api';
 import { soundEngine } from '../../lib/audio';
 import { openTelegramLink, triggerHaptic } from '../../lib/telegram';
@@ -37,6 +37,8 @@ export function BonusScreen({
   const [claimLoading, setClaimLoading] = useState(false);
   const [claimMessage, setClaimMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const timedOutRef = useRef(false);
+
   useEffect(() => {
     setCooldown(quizCooldownRemaining);
   }, [quizCooldownRemaining]);
@@ -47,10 +49,46 @@ export function BonusScreen({
     return () => clearInterval(t);
   }, [cooldown]);
 
+  const submitAnswer = useCallback(
+    async (index: number) => {
+      if (!question || answering || quizFeedback) return;
+      setAnswering(true);
+      try {
+        const res = await apiFetch<{ correct: boolean; message: string; correctIndex: number }>('/api/quiz/answer', {
+          method: 'POST',
+          body: JSON.stringify({ questionId: question.id, answerIndex: index }),
+        });
+        setQuizFeedback({
+          correct: res.correct,
+          message: res.message,
+          correctIndex: res.correctIndex,
+          chosen: index,
+        });
+        if (res.correct) {
+          soundEngine.playWin();
+          triggerHaptic('success');
+        } else {
+          soundEngine.playLoss();
+          triggerHaptic('error');
+        }
+        await onRefreshState();
+      } catch (err) {
+        setQuizError(err instanceof ApiError ? err.message : 'Server xatosi');
+        setQuestion(null);
+      } finally {
+        setAnswering(false);
+      }
+    },
+    [question, answering, quizFeedback, onRefreshState]
+  );
+
   useEffect(() => {
     if (!question || quizFeedback) return;
     if (timeLeft <= 0) {
-      void submitAnswer(-1);
+      if (!timedOutRef.current) {
+        timedOutRef.current = true;
+        void submitAnswer(-1);
+      }
       return;
     }
     const t = window.setInterval(() => {
@@ -60,10 +98,11 @@ export function BonusScreen({
       });
     }, 1000);
     return () => clearInterval(t);
-  }, [question, timeLeft, quizFeedback]);
+  }, [question, timeLeft, quizFeedback, submitAnswer]);
 
   const openQuiz = async () => {
     soundEngine.playClick();
+    timedOutRef.current = false;
     setQuizError(null);
     setQuizFeedback(null);
     setQuizLoading(true);
@@ -72,41 +111,11 @@ export function BonusScreen({
       setQuestion(q);
       setTimeLeft(q.durationSeconds || 15);
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Server xatosi: savolni ochib bo‘lmadi.';
+      const msg = err instanceof ApiError ? err.message : "Server xatosi: savolni ochib bo'lmadi.";
       setQuizError(msg);
       triggerHaptic('error');
     } finally {
       setQuizLoading(false);
-    }
-  };
-
-  const submitAnswer = async (index: number) => {
-    if (!question || answering || quizFeedback) return;
-    setAnswering(true);
-    try {
-      const res = await apiFetch<{ correct: boolean; message: string; correctIndex: number }>('/api/quiz/answer', {
-        method: 'POST',
-        body: JSON.stringify({ questionId: question.id, answerIndex: index }),
-      });
-      setQuizFeedback({
-        correct: res.correct,
-        message: res.message,
-        correctIndex: res.correctIndex,
-        chosen: index,
-      });
-      if (res.correct) {
-        soundEngine.playWin();
-        triggerHaptic('success');
-      } else {
-        soundEngine.playLoss();
-        triggerHaptic('error');
-      }
-      await onRefreshState();
-    } catch (err) {
-      setQuizError(err instanceof ApiError ? err.message : 'Server xatosi');
-      setQuestion(null);
-    } finally {
-      setAnswering(false);
     }
   };
 
@@ -238,9 +247,9 @@ export function BonusScreen({
       <div className="stage-panel rounded-2xl p-4">
         <div className="flex items-start justify-between gap-2">
           <div>
-            <div className="text-[16px] font-extrabold text-white">Guruh yoki kanalga qo&apos;shish</div>
+            <div className="text-[16px] font-extrabold text-white">Guruh yoki kanal ulashish</div>
             <p className="mt-1 text-[12px] text-blue-200/85">
-              50+ a&apos;zoli guruh yoki kanalingizga @{botUsername} botini qo&apos;shing
+              50+ a&apos;zoli guruh yoki kanalingizni ko&apos;rsating va qo&apos;shimcha imkoniyat oling
             </p>
           </div>
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-400/20 px-2.5 py-1 text-[11px] font-extrabold text-amber-300">

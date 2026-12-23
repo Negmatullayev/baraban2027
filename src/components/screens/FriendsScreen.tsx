@@ -29,6 +29,16 @@ export function FriendsScreen({ user, referrals, requiredForWithdrawal }: Friend
     }
   };
 
+  const handleShare = async () => {
+    soundEngine.playClick();
+    const res = await shareReferralLink(user.referralLink);
+    if (res === 'copied') {
+      setCopied(true);
+      triggerHaptic('success');
+      window.setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
   return (
     <div className="flex flex-1 flex-col gap-4 px-4 pb-6 pt-3">
       <div className="text-center">
@@ -85,14 +95,11 @@ export function FriendsScreen({ user, referrals, requiredForWithdrawal }: Friend
 
         <button
           type="button"
-          onClick={() => {
-            soundEngine.playClick();
-            shareReferralLink(user.referralLink);
-          }}
+          onClick={handleShare}
           className="btn-gold mt-3 flex h-12 w-full items-center justify-center gap-2 rounded-2xl text-[15px] font-extrabold"
         >
-          <Share2 className="h-4 w-4" />
-          Do&apos;stlarni taklif qilish
+          {copied ? <Check className="h-4 w-4" /> : <Share2 className="h-4 w-4" />}
+          {copied ? 'Havola nusxalandi!' : "Do'stlarni taklif qilish"}
         </button>
       </div>
 

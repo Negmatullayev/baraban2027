@@ -522,6 +522,33 @@ export function getOrCreateUser(profile: {
   return { user: created, isNew: true };
 }
 
+export function visitorIdToNumericId(visitorId: string): number {
+  const hash = crypto.createHash('sha256').update(visitorId).digest();
+  // Safe positive 48-bit integer in range [1_000_000_000, 999_999_999_999]
+  const raw = hash.readUIntBE(0, 6);
+  return 1_000_000_000 + (raw % 899_999_999_999);
+}
+
+export function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPasscode(passcode: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(passcode, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
 export function rewardReferrerIfEligible(userId: number): void {
   withTransaction((db) => {
     const user = db.prepare('SELECT telegram_id, first_name, referred_by, referral_rewarded FROM users WHERE telegram_id = ?').get(
